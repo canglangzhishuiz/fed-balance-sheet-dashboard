@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# 本地预览用（CI 会重新生成）
+# dashboard.html / docs/index.html 是 build 产物，CI 会覆盖
+# 但保留 dashboard.html 方便本地双击打开 → 不 ignore
+# docs/ 在 CI 里创建，git 不空目录
+docs/
+
+# IDE
+.vscode/
+.idea/
+.DS_Store
+
+# 临时文件
+*.tmp
+*.log
