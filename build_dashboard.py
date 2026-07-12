@@ -9,9 +9,23 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
+import pandas as pd
+
 OUT_DIR = Path(__file__).resolve().parent
 JSON_PATH = OUT_DIR / "fred_historical.json"
 HTML_PATH = OUT_DIR / "dashboard.html"
+
+# === CLI 量化参数（参考：美联储流动性综合指数）===
+ROLLING_WINDOW = 52          # z-score 滚动窗口（周）
+WEIGHTS = {
+    "TREAST": 0.20,          # 国债持仓变化
+    "MBST": 0.10,            # MBS 持仓变化
+    "RRP": 0.30,             # RRP 变化（计算时已反向）
+    "WRESBAL": 0.40,         # 准备金变化（最大权重）
+}
+WRESBAL_YELLOW_B = 3000      # 3 万亿（十亿）黄色预警
+WRESBAL_RED_B = 2500         # 2.5 万亿（十亿）红色警戒
 
 # 关键历史事件（用于在图上 markLine 标注）
 EVENTS = [
@@ -87,9 +101,118 @@ def to_chart_data(series_points):
     return [[d, v] for d, v in series_points if v is not None]
 
 
+def build_quant_panel(series):
+    """计算 SOMA 净变动 + CLI 综合流动性指数 + WRESBAL 预警。
+
+    单位：所有金额统一为百万美元（与 FRED 原生 WALCL 一致）。
+    展示时除以 1000 显示为 B（十亿美元）。
+    """
+    # 构造 DataFrame（按日期对齐）
+    df = pd.DataFrame()
+    for sid in ("TREAST", "WSHOMCB", "RRPONTSYD", "WRESBAL"):
+        rows = [(d, v) for d, v in series[sid] if v is not None]
+        if not rows:
+            continue
+        s = pd.DataFrame(rows, columns=["date", sid])
+        s["date"] = pd.to_datetime(s["date"])
+        s = s.set_index("date").sort_index()
+        df[sid] = s[sid]
+
+    df = df.sort_index().ffill().dropna(how="all")
+
+    # WoW delta
+    delta = df.diff()
+    delta.columns = ["d_TREAST", "d_MBST", "d_RRP", "d_WRESBAL"]
+    out = pd.concat([df, delta], axis=1)
+    out["d_SOMA"] = out["d_TREAST"] + out["d_MBST"]  # SOMA 净扩缩表
+
+    # === CLI 综合流动性指数 ===
+    # 52 周滚动 z-score 加权求和（RRP 反向）
+    cli_series = pd.Series(index=out.index, dtype=float)
+    z_components = {}
+    for col, key in [("d_TREAST", "TREAST"), ("d_MBST", "MBST"),
+                     ("d_RRP", "RRP"), ("d_WRESBAL", "WRESBAL")]:
+        s = out[col]
+        rm = s.rolling(ROLLING_WINDOW, min_periods=ROLLING_WINDOW // 2).mean()
+        rs = s.rolling(ROLLING_WINDOW, min_periods=ROLLING_WINDOW // 2).std()
+        z = (s - rm) / rs.replace(0, np.nan)
+        if key == "RRP":
+            z = -z  # RRP 上升 = 流动性收紧，反向
+            z_components["RRP_adj"] = z
+        else:
+            z_components[key] = z
+
+    cli = (
+        WEIGHTS["TREAST"]   * z_components["TREAST"]
+        + WEIGHTS["MBST"]   * z_components["MBST"]
+        + WEIGHTS["RRP"]    * z_components["RRP_adj"]
+        + WEIGHTS["WRESBAL"] * z_components["WRESBAL"]
+    )
+    out["CLI"] = cli
+
+    # 转成 ECharts 格式
+    def to_pairs(col):
+        return [[d.strftime("%Y-%m-%d"), None if pd.isna(v) else float(v)]
+                for d, v in out[col].items()]
+
+    # WRESBAL 预警
+    latest_reserves_b = out["WRESBAL"].iloc[-1] / 1000.0  # 百万 → 十亿
+    if pd.isna(latest_reserves_b):
+        alert_level = "unknown"
+        alert_text = "数据不足"
+        alert_color = "muted"
+    elif latest_reserves_b < WRESBAL_RED_B:
+        alert_level = "red"
+        alert_text = f"🔴 红色警戒：跌破 {WRESBAL_RED_B/1000:.1f}T"
+        alert_color = "down"
+    elif latest_reserves_b < WRESBAL_YELLOW_B:
+        alert_level = "yellow"
+        alert_text = f"🟡 黄色预警：逼近 {WRESBAL_YELLOW_B/1000:.1f}T"
+        alert_color = "warn"
+    else:
+        alert_level = "green"
+        alert_text = "🟢 安全区间"
+        alert_color = "up"
+
+    # CLI 信号判读
+    latest_cli = out["CLI"].iloc[-1]
+    if pd.isna(latest_cli):
+        cli_text = "数据不足（窗口未满）"
+        cli_color = "muted"
+    elif latest_cli >= 1.0:
+        cli_text = "🟢 显著转松"
+        cli_color = "up"
+    elif latest_cli >= 0.3:
+        cli_text = "🟢 温和转松"
+        cli_color = "up"
+    elif latest_cli > -0.3:
+        cli_text = "⚪ 中性"
+        cli_color = "neutral"
+    elif latest_cli > -1.0:
+        cli_text = "🟡 温和收紧"
+        cli_color = "warn"
+    else:
+        cli_text = "🔴 显著收紧"
+        cli_color = "down"
+
+    return {
+        "soma_change_b": out["d_SOMA"].iloc[-1] / 1000.0 if not pd.isna(out["d_SOMA"].iloc[-1]) else 0,
+        "soma_direction": "扩表" if (out["d_SOMA"].iloc[-1] or 0) > 0 else "缩表",
+        "cli_value": float(latest_cli) if not pd.isna(latest_cli) else 0,
+        "cli_text": cli_text,
+        "cli_color": cli_color,
+        "wresbal_b": float(latest_reserves_b) if not pd.isna(latest_reserves_b) else 0,
+        "alert_text": alert_text,
+        "alert_color": alert_color,
+        "cli_series": to_pairs("CLI"),
+        "soma_series": to_pairs("d_SOMA"),
+    }
+
+
 def main():
     series, fetched_at = load_series()
     kpi = build_kpis(series)
+    quant = build_quant_panel(series)
 
     # 准备各图数据
     walcl_data = to_chart_data(series["WALCL"])
@@ -133,6 +256,14 @@ def main():
     html = html.replace("__TGA__", f"{kpi['tga']/1000:.0f}B")
     html = html.replace("__RRP__", f"{kpi['rrp']/1000:.1f}B")
     html = html.replace("__RESERVES__", f"{kpi['reserves']/1e6:.2f}T")
+    # 量化指标
+    html = html.replace("__SOMA__", f"{quant['soma_change_b']:+,.1f}B")
+    html = html.replace("__SOMA_DIR__", quant["soma_direction"])
+    html = html.replace("__CLI_VALUE__", f"{quant['cli_value']:+.2f}")
+    html = html.replace("__CLI_TEXT__", quant["cli_text"])
+    html = html.replace("__CLI_COLOR__", quant["cli_color"])
+    html = html.replace("__ALERT_TEXT__", quant["alert_text"])
+    html = html.replace("__ALERT_COLOR__", quant["alert_color"])
 
     # 注入图表数据（JSON 安全）
     payload = {
@@ -146,12 +277,21 @@ def main():
         "net_liq": net_liq_data,
         "monthly_change": monthly_change,
         "events": [{"date": d, "name": n} for d, n in EVENTS],
+        # === 量化面板数据 ===
+        "soma_series": quant["soma_series"],  # 百万美元/周
+        "cli_series": quant["cli_series"],
     }
     payload_json = json.dumps(payload, ensure_ascii=False)
     html = html.replace("__DATA_PAYLOAD__", payload_json)
 
     HTML_PATH.write_text(html, encoding="utf-8")
     print(f"✓ HTML: {HTML_PATH}  ({HTML_PATH.stat().st_size / 1024:.1f} KB)")
+
+    # 同步生成 docs/index.html（给 GitHub Pages 部署用）
+    docs_dir = OUT_DIR / "docs"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    (docs_dir / "index.html").write_text(html, encoding="utf-8")
+    print(f"✓ docs/: {(docs_dir / 'index.html').stat().st_size / 1024:.1f} KB")
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -259,6 +399,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div class="value">__RRP__</div>
     <div class="sub">RRPONTSYD · 流动性缓冲</div>
   </div>
+  <div class="kpi">
+    <div class="label">SOMA 净变动</div>
+    <div class="value">__SOMA__</div>
+    <div class="sub">= Δ国债 + ΔMBS · __SOMA_DIR__</div>
+  </div>
+  <div class="kpi">
+    <div class="label">综合流动性 CLI</div>
+    <div class="value">__CLI_VALUE__</div>
+    <div class="sub" id="cli-text">__CLI_TEXT__</div>
+  </div>
+  <div class="kpi">
+    <div class="label">准备金水位预警</div>
+    <div class="value" id="alert-value" style="font-size:18px;line-height:1.4;padding-top:6px;">__ALERT_TEXT__</div>
+    <div class="sub">黄线 3.0T · 红线 2.5T</div>
+  </div>
 </div>
 
 <div class="grid">
@@ -290,6 +445,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <h3>⑤ 流动性三件套 · 缓冲垫视角</h3>
     <div class="desc">WRESBAL（准备金）vs TGA（财政部）vs ON RRP（货币基金）—— 看缩表是否要撞墙</div>
     <div id="chart-trio" class="chart-main"></div>
+  </div>
+
+  <div class="chart" style="grid-column: span 2; border-color: #f59e0b33;">
+    <h3>⑥ 综合流动性指数 CLI · 52 周滚动 z-score</h3>
+    <div class="desc">加权：准备金 40% + RRP 30%（反向）+ 国债 20% + MBS 10%。&gt;1 显著转松，&lt;-1 显著收紧</div>
+    <div id="chart-cli" class="chart-main"></div>
+  </div>
+
+  <div class="chart">
+    <h3>⑦ SOMA 周变动 · 真正的扩/缩表</h3>
+    <div class="desc">= Δ国债 + ΔMBS（剔除 TGA/RRP 噪声，看 Fed 真实动作）</div>
+    <div id="chart-soma" class="chart-main"></div>
+  </div>
+
+  <div class="chart">
+    <h3>⑧ 准备金绝对水位 · 缩表撞墙预警</h3>
+    <div class="desc">3T 黄线 / 2.5T 红线。WRESBAL 进黄/红区 Fed 通常会放慢或停止缩表</div>
+    <div id="chart-reserves" class="chart-main"></div>
   </div>
 </div>
 
@@ -418,8 +591,83 @@ const change = parseFloat(document.getElementById('kpi-change-pct').textContent)
 const chEl = document.getElementById('kpi-change-pct');
 chEl.className = 'sub ' + (change > 0 ? 'up' : 'down');
 
+// CLI 文字颜色（class 注入）
+const cliColorMap = { up: 'var(--up)', down: 'var(--down)', warn: 'var(--warn)', neutral: 'var(--muted)', muted: 'var(--muted)' };
+const cliTextEl = document.getElementById('cli-text');
+if (cliTextEl && '__CLI_COLOR__') {
+  cliTextEl.style.color = cliColorMap['__CLI_COLOR__'] || 'var(--muted)';
+  cliTextEl.style.fontWeight = '600';
+}
+
+// ⑥ CLI 综合流动性指数
+const c6 = echarts.init(document.getElementById('chart-cli'));
+c6.setOption({
+  ...baseOpt,
+  grid: { left: 60, right: 24, top: 30, bottom: 50 },
+  yAxis: { type: 'value', axisLine: { lineStyle: { color: '#2a3140' } }, splitLine: { lineStyle: { color: '#1a1f2b' } }, axisLabel: { color: '#8b95a7' } },
+  series: [{
+    name: 'CLI', type: 'line', data: DATA.cli_series, smooth: true,
+    lineStyle: { width: 2, color: '#a855f7' },
+    areaStyle: { color: { type: 'linear', x: 0, y: 0, x2: 0, y2: 1, colorStops: [{offset: 0, color: 'rgba(168,85,247,0.3)'}, {offset: 1, color: 'rgba(168,85,247,0)'}] } },
+    markLine: {
+      symbol: 'none', silent: true,
+      lineStyle: { type: 'dashed', width: 1 },
+      label: { fontSize: 10 },
+      data: [
+        { yAxis: 1, lineStyle: { color: '#10b981' }, label: { formatter: '显著转松 +1', color: '#10b981' } },
+        { yAxis: 0, lineStyle: { color: '#8b95a7' }, label: { formatter: '中性 0', color: '#8b95a7' } },
+        { yAxis: -1, lineStyle: { color: '#ef4444' }, label: { formatter: '显著收紧 -1', color: '#ef4444' } },
+      ],
+    },
+  }],
+});
+
+// ⑦ SOMA 周变动柱状
+const c7 = echarts.init(document.getElementById('chart-soma'));
+c7.setOption({
+  ...baseOpt,
+  grid: { left: 60, right: 24, top: 30, bottom: 50 },
+  yAxis: { type: 'value', axisLine: { lineStyle: { color: '#2a3140' } }, splitLine: { lineStyle: { color: '#1a1f2b' } }, axisLabel: { color: '#8b95a7', formatter: v => (v/1000).toFixed(0)+'B' } },
+  series: [{
+    name: 'SOMA 周变', type: 'bar', data: DATA.soma_series,
+    itemStyle: {
+      color: p => {
+        const v = p.data && Array.isArray(p.data) ? p.data[1] : p.value;
+        return v >= 0 ? '#10b981' : '#ef4444';
+      },
+    },
+  }],
+});
+
+// ⑧ 准备金绝对水位（带预警线）
+const c8 = echarts.init(document.getElementById('chart-reserves'));
+c8.setOption({
+  ...baseOpt,
+  grid: { left: 60, right: 24, top: 30, bottom: 50 },
+  yAxis: { type: 'value', axisLine: { lineStyle: { color: '#2a3140' } }, splitLine: { lineStyle: { color: '#1a1f2b' } }, axisLabel: { color: '#8b95a7', formatter: v => (v/1000).toFixed(1)+'T' } },
+  series: [{
+    name: '准备金', type: 'line', data: DATA.reserves, smooth: true,
+    lineStyle: { width: 2, color: '#3b82f6' },
+    areaStyle: { color: 'rgba(59,130,246,0.12)' },
+    markLine: {
+      symbol: 'none', silent: true,
+      lineStyle: { width: 1.5, type: 'dashed' },
+      label: { fontSize: 11, fontWeight: 'bold' },
+      data: [
+        { yAxis: 3000 * 1000, lineStyle: { color: '#f59e0b' }, label: { formatter: '🟡 黄线 3.0T', color: '#f59e0b' } },
+        { yAxis: 2500 * 1000, lineStyle: { color: '#ef4444' }, label: { formatter: '🔴 红线 2.5T', color: '#ef4444' } },
+      ],
+    },
+    markArea: {
+      silent: true,
+      itemStyle: { color: 'rgba(239,68,68,0.08)' },
+      data: [[{ yAxis: 0 }, { yAxis: 2500 * 1000 }]],
+    },
+  }],
+});
+
 // 自适应
-window.addEventListener('resize', () => [c1, c2, c3, c4, c5].forEach(c => c.resize()));
+window.addEventListener('resize', () => [c1, c2, c3, c4, c5, c6, c7, c8].forEach(c => c.resize()));
 </script>
 </body>
 </html>

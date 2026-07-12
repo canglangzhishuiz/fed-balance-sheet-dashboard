@@ -8,20 +8,54 @@
 
 ## 📊 看什么
 
+### 顶部 KPI（9 张卡片）
 | 卡片 | 含义 | 看点 |
 |---|---|---|
 | **WALCL** | 美联储总资产 | 扩/缩表的直接信号，疫情期间从 4T 涨到 9T |
+| **周变动** | WALCL 上周变化 | ⚠ 单看容易误判，结合 CLI 看 |
 | **Net Liquidity** | 净流动性 = WALCL − TGA − RRP | 真正进入市场的美元（Scott Walsworth 公式）|
 | **WRESBAL** | 银行准备金 | 缩表"硬刹车"信号，降到舒适线下 Fed 就停 |
 | **TGA** | 财政部账户 | 抽水器，发债/财政支出时此消彼长 |
 | **ON RRP** | 隔夜逆回购 | 流动性缓冲，归零 = Fed 没缓冲了 |
+| **SOMA 净变动** | Δ国债 + ΔMBS | 剔除 TGA/RRP 噪声后的真实扩/缩表 |
+| **综合流动性 CLI** | 52 周滚动 z-score 加权 | ⭐ 最重要信号：是否真的在扩/缩表 |
+| **准备金水位预警** | WRESBAL 绝对位置 | 黄线 3T / 红线 2.5T |
 
-5 张图：
+### 8 张图
 1. **WALCL 长期趋势**（23 年扩表史 + 关键事件标注）
 2. **WALCL 拆解堆叠**（美债 + MBS）
 3. **净流动性**
-4. **月变动柱状**（红=缩、绿=扩，含 950亿/月 缩表 cap 参考线）
+4. **月变动柱状**（含 950亿/月 缩表 cap 参考线）
 5. **流动性三件套**（准备金 vs TGA vs RRP）
+6. **CLI 综合流动性指数**（紫色，含 ±1 警戒线）
+7. **SOMA 周变动**（剔除噪声的真实扩/缩表）
+8. **准备金绝对水位**（含 3T/2.5T 预警线 + 红区 markArea）
+
+---
+
+## 🧮 量化公式参考
+
+### 综合流动性指数 (CLI)
+52 周滚动 z-score 加权：
+```
+CLI = 0.20 × z(ΔTREAST) + 0.10 × z(ΔMBS) + 0.30 × (-z(ΔRRP)) + 0.40 × z(ΔWRESBAL)
+```
+- 权重：准备金 40% 最大（缩表最直接刹车信号）
+- RRP 反向（上升 = 流动性收紧）
+- 52 周窗口（约 1 年）
+
+**判读**：
+| CLI 值 | 信号 |
+|---|---|
+| ≥ +1.0 | 🟢 显著转松 — 利好风险资产/黄金，压制美债 |
+| +0.3 ~ +1.0 | 🟢 温和转松 |
+| -0.3 ~ +0.3 | ⚪ 中性 |
+| -1.0 ~ -0.3 | 🟡 温和收紧 |
+| ≤ -1.0 | 🔴 显著收紧 — 警惕风险资产回调 |
+
+### 准备金预警线
+- 🟡 **3.0T 黄线**：Fed 通常放慢缩表节奏
+- 🔴 **2.5T 红线**：历史上此区间曾引发回购市场异常（参考 2019-09 钱荒）
 
 ---
 
@@ -30,13 +64,13 @@
 ```
 .
 ├── fetch_fred.py              # 拉取 FRED 原始 CSV，按周三对齐合并
-├── build_dashboard.py         # 生成 dashboard.html（暗色 ECharts）
+├── build_dashboard.py         # 生成 dashboard.html（暗色 ECharts）+ CLI 量化
 ├── requirements.txt           # Python 依赖
 ├── .github/workflows/
 │   └── deploy.yml             # CI：每周五拉数据 + 重新部署
-├── docs/                      # GitHub Pages 部署目录（CI 自动生成）
-│   └── index.html
-├── dashboard.html             # 本地预览用（CI 也会生成）
+├── docs/                      # GitHub Pages 部署目录
+│   └── index.html             # （build 时自动同步生成）
+├── dashboard.html             # 本地预览用（build 时自动生成）
 ├── fred_historical.json       # 嵌套 JSON 数据
 ├── fred_historical.xlsx       # Excel（含 Meta + Merged 两张 sheet）
 └── README.md
@@ -149,6 +183,22 @@ SERIES = [
 - `--down`（默认红色）= 缩表/跌
 
 不喜欢国际市场配色？把两个颜色对调就是 A 股习惯（红=涨/扩、绿=跌/缩）。
+
+#### 调整 CLI 权重
+
+编辑 `build_dashboard.py` 顶部：
+
+```python
+WEIGHTS = {
+    "TREAST": 0.20,    # 国债持仓变化
+    "MBST": 0.10,      # MBS 持仓变化
+    "RRP": 0.30,       # RRP 变化（计算时已反向）
+    "WRESBAL": 0.40,   # 准备金变化（最大权重）
+}
+ROLLING_WINDOW = 52   # z-score 滚动窗口（周）
+```
+
+权重可自行回测调整，参考 [Walsworth 流动性框架](https://www.lynalden.com/fed-liquidity-framework/)。
 
 ---
 
